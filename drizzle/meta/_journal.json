@@ -8,6 +8,13 @@
       "when": 1779990309975,
       "tag": "0000_flippant_changeling",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "5",
+      "when": 1794110877150,
+      "tag": "0001_add_expense_limit_columns",
+      "breakpoints": true
     }
   ]
 }
