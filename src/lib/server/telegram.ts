@@ -2,6 +2,7 @@ import { db } from '../../db';
 import { users, transactions, savingsGoals } from '../../db/schema';
 import { eq, desc } from 'drizzle-orm';
 import { parseTransaction, parseReceiptImage, cleanTransactionDescription } from './ai';
+import crypto from 'node:crypto';
 
 export function getTelegramToken(): string {
   return (
@@ -17,6 +18,40 @@ export function getTelegramBotUsername(): string {
     process.env.TELEGRAM_BOT_USERNAME ||
     'uangku_bot'
   );
+}
+
+export function getAppBaseUrl(): string {
+  const envUrl =
+    (typeof import.meta.env !== 'undefined' && (import.meta.env.APP_URL || import.meta.env.BETTER_AUTH_URL)) ||
+    process.env.APP_URL ||
+    process.env.BETTER_AUTH_URL;
+
+  if (envUrl) {
+    return envUrl.replace(/\/$/, '');
+  }
+
+  const vercelUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
+  if (vercelUrl) {
+    return `https://${vercelUrl.replace(/\/$/, '')}`;
+  }
+
+  return 'http://localhost:4321';
+}
+
+export function generateReportPdfToken(chatId: string | number, month: string): string {
+  const secret = process.env.BETTER_AUTH_SECRET || 'uangku-report-secret-key';
+  return crypto.createHmac('sha256', secret).update(`${chatId}:${month}`).digest('hex');
+}
+
+export function verifyReportPdfToken(chatId: string | number, month: string, token: string): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const expected = generateReportPdfToken(chatId, month);
+  if (token.length !== expected.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(token));
+  } catch {
+    return false;
+  }
 }
 
 export async function sendTelegramMessage(chatId: string | number, text: string, extra: Record<string, any> = {}) {
@@ -220,7 +255,7 @@ export async function handleTelegramUpdate(update: any) {
           `• <b>Kirim Foto Struk:</b> Kirim foto bukti transfer / struk belanja, AI Vision langsung mencatatnya!\n` +
           `• <b>Catat Cepat:</b> Ketik santai, misal: <i>"Beli kopi susu 25rb"</i> atau <i>"Gaji bulanan 5jt"</i>\n` +
           `• <b>/saldo:</b> Cek saldo dan ringkasan keuangan saat ini\n` +
-          `• <b>/laporan:</b> Lihat rekap pengeluaran & kategori transaksi\n` +
+          `• <b>/laporan:</b> Lihat rekap pengeluaran, status surplus/defisit & unduh laporan PDF\n` +
           `• <b>/budget:</b> Pantau batas anggaran & target tabungan\n` +
           `• <b>/bantuan:</b> Panduan lengkap perintah bot`;
 
@@ -273,7 +308,7 @@ export async function handleTelegramUpdate(update: any) {
       `💰 <b>/saldo</b>\n` +
       `Cek total saldo, total pemasukan, dan pengeluaran kamu saat ini.\n\n` +
       `📊 <b>/laporan</b>\n` +
-      `Lihat laporan ringkasan transaksi bulan ini beserta breakdown per kategori.\n\n` +
+      `Lihat ringkasan transaksi bulan ini, status defisit/surplus, dan tautan unduh/cetak laporan PDF lengkap.\n\n` +
       `🎯 <b>/budget</b>\n` +
       `Pantau batas belanja, target penghasilan, dan progres target tabungan.\n\n` +
       `✨ <b>Catat Cepat dengan AI Teks:</b>\n` +
@@ -388,15 +423,26 @@ async function handleSaldoCommand(chatId: string, user: typeof users.$inferSelec
  * /laporan command handler
  */
 async function handleLaporanCommand(chatId: string, user: typeof users.$inferSelect, cmdText: string) {
-  const currentMonth = getCurrentMonthString();
+  let targetMonth = getCurrentMonthString();
+  const parts = cmdText.trim().split(/\s+/);
+  if (parts.length > 1) {
+    const arg = parts[1];
+    if (/^\d{4}-\d{2}$/.test(arg)) {
+      targetMonth = arg;
+    } else if (/^\d{1,2}$/.test(arg)) {
+      const y = new Date().getFullYear();
+      targetMonth = `${y}-${arg.padStart(2, '0')}`;
+    }
+  }
+
   const allTx = await db
     .select()
     .from(transactions)
     .where(eq(transactions.userId, user.id))
     .orderBy(desc(transactions.tanggal), desc(transactions.id));
 
-  // Filter transactions for this month
-  const monthTx = allTx.filter((t) => t.tanggal.startsWith(currentMonth));
+  // Filter transactions for target month
+  const monthTx = allTx.filter((t) => t.tanggal.startsWith(targetMonth));
 
   const incomeTx = monthTx.filter((t) => t.tipe === 'pemasukan');
   const expenseTx = monthTx.filter((t) => t.tipe === 'pengeluaran');
@@ -404,6 +450,11 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
   const totalIncome = incomeTx.reduce((sum, t) => sum + t.nominal, 0);
   const totalExpense = expenseTx.reduce((sum, t) => sum + t.nominal, 0);
   const netSavings = totalIncome - totalExpense;
+
+  const isSurplus = netSavings > 0;
+  const isDeficit = netSavings < 0;
+  const statusLabel = isSurplus ? 'SURPLUS' : isDeficit ? 'DEFISIT' : 'SEIMBANG';
+  const statusEmoji = isSurplus ? '🟢' : isDeficit ? '🔴' : '⚪';
 
   // Category breakdown for expenses
   const categoryMap: Record<string, number> = {};
@@ -413,12 +464,22 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
 
   const categoryEntries = Object.entries(categoryMap).sort((a, b) => b[1] - a[1]);
 
-  let msg = `📊 <b>LAPORAN KEUANGAN BULAN INI</b>\n` +
-    `Periode: <b>${currentMonth}</b>\n` +
+  const baseUrl = getAppBaseUrl();
+  const token = generateReportPdfToken(chatId, targetMonth);
+  const pdfUrl = `${baseUrl}/api/reports/pdf?chatId=${encodeURIComponent(chatId)}&month=${encodeURIComponent(targetMonth)}&token=${encodeURIComponent(token)}`;
+
+  let msg = `📊 <b>LAPORAN KEUANGAN BULANAN</b>\n` +
+    `Periode: <b>${targetMonth}</b>\n` +
     `━━━━━━━━━━━━━━━━━━━━\n` +
-    `📈 <b>Pemasukan:</b> +${formatIDR(totalIncome)} (${incomeTx.length} tx)\n` +
-    `📉 <b>Pengeluaran:</b> -${formatIDR(totalExpense)} (${expenseTx.length} tx)\n` +
+    `📈 <b>Pemasukan:</b> +${formatIDR(totalIncome)} (${incomeTx.length} transaksi)\n` +
+    `📉 <b>Pengeluaran:</b> -${formatIDR(totalExpense)} (${expenseTx.length} transaksi)\n` +
     `💵 <b>Selisih Bersih:</b> <code>${netSavings >= 0 ? '+' : ''}${formatIDR(netSavings)}</code>\n` +
+    `🎯 <b>Status Keuangan:</b> ${statusEmoji} <b>${statusLabel}</b>\n` +
+    (isSurplus
+      ? `✨ <i>Kondisi keuangan surplus! Tabungan bertambah +${formatIDR(netSavings)}.</i>\n`
+      : isDeficit
+      ? `⚠️ <i>Kondisi keuangan defisit! Pengeluaran melebihi pemasukan (-${formatIDR(Math.abs(netSavings))}).</i>\n`
+      : `⚖️ <i>Pemasukan dan pengeluaran Anda seimbang (impas).</i>\n`) +
     `━━━━━━━━━━━━━━━━━━━━\n\n`;
 
   if (categoryEntries.length > 0) {
@@ -439,13 +500,27 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
       msg += `${sign} <b>${formatIDR(tx.nominal)}</b> | ${tx.kategori}\n` +
         `  <i>${tx.catatan || '-'} (${tx.tanggal})</i>\n`;
     }
+    msg += `\n`;
   } else {
-    msg += `<i>Belum ada transaksi di bulan ini.</i>\n`;
+    msg += `<i>Belum ada transaksi di periode ini.</i>\n\n`;
   }
 
-  msg += `\n📱 <i>Lihat grafik dan export lengkap di dashboard Uangku.</i>`;
+  msg += `📄 <b>Unduh / Cetak Laporan PDF:</b>\n` +
+    `👉 <a href="${pdfUrl}">Klik di sini untuk melihat Laporan PDF (${statusLabel})</a>\n\n` +
+    `📱 <i>Buka tautan di atas atau klik tombol di bawah untuk melihat rincian surplus/defisit dan menyimpannya sebagai file PDF.</i>`;
 
-  await sendTelegramMessage(chatId, msg);
+  await sendTelegramMessage(chatId, msg, {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: `📄 Lihat Laporan PDF (${statusEmoji} ${statusLabel})`,
+            url: pdfUrl,
+          },
+        ],
+      ],
+    },
+  });
 }
 
 /**
