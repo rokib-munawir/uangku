@@ -567,7 +567,6 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
   const htmlPdfUrl = escapeHtml(pdfUrl);
 
   msg += `📄 <b>Unduh / Cetak Laporan PDF:</b>\n` +
-    `👉 <a href="${htmlPdfUrl}">${htmlPdfUrl}</a>\n\n` +
     `🔗 <a href="${htmlPdfUrl}">Buka Laporan PDF (${statusLabel})</a>\n\n` +
     `📱 <i>Klik tautan di atas untuk melihat rincian surplus/defisit dan menyimpannya sebagai file PDF.</i>`;
 
