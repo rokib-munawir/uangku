@@ -564,12 +564,6 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
     msg += `<i>Belum ada transaksi di periode ini.</i>\n\n`;
   }
 
-  const htmlPdfUrl = escapeHtml(pdfUrl);
-
-  msg += `📄 <b>Unduh / Cetak Laporan PDF:</b>\n` +
-    `🔗 <a href="${htmlPdfUrl}">Buka Laporan PDF (${statusLabel})</a>\n\n` +
-    `📱 <i>Klik tautan di atas untuk melihat rincian surplus/defisit dan menyimpannya sebagai file PDF.</i>`;
-
   const extra: Record<string, any> = {};
   if (isValidTelegramButtonUrl(pdfUrl)) {
     extra.reply_markup = {
