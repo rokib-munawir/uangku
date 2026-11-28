@@ -54,6 +54,35 @@ export function verifyReportPdfToken(chatId: string | number, month: string, tok
   }
 }
 
+export function isValidTelegramButtonUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal')
+    ) {
+      return false;
+    }
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export function escapeHtml(str: string): string {
+  if (!str) return '';
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
 export async function sendTelegramMessage(chatId: string | number, text: string, extra: Record<string, any> = {}) {
   const token = getTelegramToken();
   if (!token) {
@@ -77,6 +106,34 @@ export async function sendTelegramMessage(chatId: string | number, text: string,
     if (!res.ok) {
       const err = await res.text();
       console.error("Telegram API error:", err);
+      // Fallback 1: If Telegram rejected due to inline keyboard button URL, retry without reply_markup
+      if (extra && extra.reply_markup) {
+        console.warn("Retrying sendMessage without reply_markup fallback...");
+        const retryRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text,
+            parse_mode: 'HTML',
+          }),
+        });
+        if (retryRes.ok) return true;
+      }
+      // Fallback 2: If HTML entity parse error, retry as clean plain text
+      if (err.includes("can't parse entities")) {
+        console.warn("Retrying sendMessage with plain text fallback...");
+        const plainText = text.replace(/<[^>]*>/g, '');
+        const retryRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: plainText,
+          }),
+        });
+        return retryRes.ok;
+      }
       return false;
     }
     return true;
@@ -473,10 +530,10 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
     `━━━━━━━━━━━━━━━━━━━━\n` +
     `📈 <b>Pemasukan:</b> +${formatIDR(totalIncome)} (${incomeTx.length} transaksi)\n` +
     `📉 <b>Pengeluaran:</b> -${formatIDR(totalExpense)} (${expenseTx.length} transaksi)\n` +
-    `💵 <b>Selisih Bersih:</b> <code>${netSavings >= 0 ? '+' : ''}${formatIDR(netSavings)}</code>\n` +
+    `💵 <b>Saldo:</b> <code>${netSavings >= 0 ? '+' : ''}${formatIDR(netSavings)}</code>\n` +
     `🎯 <b>Status Keuangan:</b> ${statusEmoji} <b>${statusLabel}</b>\n` +
     (isSurplus
-      ? `✨ <i>Kondisi keuangan surplus! Tabungan bertambah +${formatIDR(netSavings)}.</i>\n`
+      ? `✨ <i>Kondisi keuangan surplus! sisa tabungan +${formatIDR(netSavings)}.</i>\n`
       : isDeficit
       ? `⚠️ <i>Kondisi keuangan defisit! Pengeluaran melebihi pemasukan (-${formatIDR(Math.abs(netSavings))}).</i>\n`
       : `⚖️ <i>Pemasukan dan pengeluaran Anda seimbang (impas).</i>\n`) +
@@ -497,20 +554,26 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
     msg += `🕒 <b>5 Transaksi Terakhir:</b>\n`;
     for (const tx of latestTx) {
       const sign = tx.tipe === 'pemasukan' ? '🟢 +' : '🔴 -';
-      msg += `${sign} <b>${formatIDR(tx.nominal)}</b> | ${tx.kategori}\n` +
-        `  <i>${tx.catatan || '-'} (${tx.tanggal})</i>\n`;
+      const safeCat = escapeHtml(tx.kategori);
+      const safeNote = escapeHtml(tx.catatan || '-');
+      msg += `${sign} <b>${formatIDR(tx.nominal)}</b> | ${safeCat}\n` +
+        `  <i>${safeNote} (${tx.tanggal})</i>\n`;
     }
     msg += `\n`;
   } else {
     msg += `<i>Belum ada transaksi di periode ini.</i>\n\n`;
   }
 
-  msg += `📄 <b>Unduh / Cetak Laporan PDF:</b>\n` +
-    `👉 <a href="${pdfUrl}">Klik di sini untuk melihat Laporan PDF (${statusLabel})</a>\n\n` +
-    `📱 <i>Buka tautan di atas atau klik tombol di bawah untuk melihat rincian surplus/defisit dan menyimpannya sebagai file PDF.</i>`;
+  const htmlPdfUrl = escapeHtml(pdfUrl);
 
-  await sendTelegramMessage(chatId, msg, {
-    reply_markup: {
+  msg += `📄 <b>Unduh / Cetak Laporan PDF:</b>\n` +
+    `👉 <a href="${htmlPdfUrl}">${htmlPdfUrl}</a>\n\n` +
+    `🔗 <a href="${htmlPdfUrl}">Buka Laporan PDF (${statusLabel})</a>\n\n` +
+    `📱 <i>Klik tautan di atas untuk melihat rincian surplus/defisit dan menyimpannya sebagai file PDF.</i>`;
+
+  const extra: Record<string, any> = {};
+  if (isValidTelegramButtonUrl(pdfUrl)) {
+    extra.reply_markup = {
       inline_keyboard: [
         [
           {
@@ -519,8 +582,10 @@ async function handleLaporanCommand(chatId: string, user: typeof users.$inferSel
           },
         ],
       ],
-    },
-  });
+    };
+  }
+
+  await sendTelegramMessage(chatId, msg, extra);
 }
 
 /**
